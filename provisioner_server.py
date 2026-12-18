@@ -71,25 +71,24 @@ app.register_blueprint(actions_bp)
 app.register_blueprint(substrate_bp)
 app.register_blueprint(batch_bp)  # [batch]
 
-_started = False
+
+def _start_automation() -> None:
+    """[autostart] Start the block/event streams that drive the rotation and
+    the deposit race. Runs when the app is loaded, NOT on the first page
+    request: after an unattended service restart nobody opens the dashboard,
+    and the automation stayed dead for 8-9 h (mainnet epochs 2766 and 2802).
+    Needs exactly one gunicorn worker: each worker would run its own copy."""
+    _load_config()
+    from lib.nodes import start_node_monitors
+    start_node_monitors()
+    from lib.rues import start as start_rues
+    start_rues()
 
 
-@app.before_request
-def _ensure_started():
-    global _started
-    if not _started:
-        _started = True
-        _load_config()
-        from lib.nodes import start_node_monitors
-        start_node_monitors()
-        from lib.rues import start as start_rues
-        start_rues()
-        from lib.rues import start
-        start()
+_start_automation()
 
 
 if __name__ == "__main__":
-    _load_config()
     print(f"  Provisioner Manager API  ->  http://localhost:{PORT}")
     print(f"  Wallet: {WALLET_PATH}  |  Network: {NETWORK}")
     print(f"  Contract: {CONTRACT_ID[:20]}...")
@@ -98,8 +97,4 @@ if __name__ == "__main__":
     else:
         print(f"  Auth: disabled")
     print()
-    from lib.nodes import start_node_monitors
-    start_node_monitors()
-    from lib.rues import start as rues_start
-    rues_start()
     app.run(host="0.0.0.0", port=PORT, threaded=True, debug=False)

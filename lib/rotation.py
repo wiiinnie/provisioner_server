@@ -200,6 +200,19 @@ def _load_state() -> None:
             with _state_lock:
                 _rotation_state.update(saved)
             _rlog_info(f"loaded persisted state: {saved.get('state')} enabled={saved.get('enabled')}")
+            # [autostart] A restart in the middle of a rotation persists
+            # IN_PROGRESS, but the thread that would clear it is gone: rotation
+            # and deposit race would stay blocked forever. The epoch keeps
+            # counting as rotated; the state check / sweeper pick up the pair.
+            if saved.get("state") == IN_PROGRESS:
+                with _state_lock:
+                    _rotation_state["state"] = ROTATING
+                _rlog_warn("restarted in the middle of a rotation — automation resumed, "
+                           "check the rotation pair and the pool")
+                _alert_rotation_failure(
+                    saved.get("last_rotation_epoch", 0), "rotation interrupted by a service restart",
+                    "the dashboard restarted while the rotation was running",
+                    "liquidated stake may still be in the pool — check the pair and the pool now")
     except Exception as e:
         _log(f"[rotation] load error: {e}")
 
