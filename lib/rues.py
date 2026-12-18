@@ -120,6 +120,7 @@ def _signal_tx_confirms(fn_name: str, decoded: dict, prov_addr: str = "") -> Non
 # contract events arrive without their own block context (RUES dispatcher
 # only attaches height for block_accepted topic).
 _last_known_height: int = 0
+_last_block_ts: float   = 0.0   # [stall_alert] wall clock of the last block_accepted
 _block_waiters:      dict = {}           # {target_block: threading.Event}
 _block_waiters_lock       = threading.Lock()
 
@@ -394,7 +395,7 @@ def _decode_payload(location: str, payload: bytes) -> dict:
 
 def _append_log(topic: str, header: dict, decoded: dict, payload: bytes) -> None:
     ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-    global _last_known_height
+    global _last_known_height, _last_block_ts
     height = None
     if topic == "block_accepted":
         h = decoded.get("header") or {}
@@ -410,6 +411,7 @@ def _append_log(topic: str, header: dict, decoded: dict, payload: bytes) -> None
                 height = int(m.group(1))
         if height:
             _last_known_height = height
+            _last_block_ts = time.time()
             _log(f"[rues] block height={height}")
     entry = {
         "ts":          ts,
@@ -640,11 +642,55 @@ def _rues_thread() -> None:
             time.sleep(backoff)
             backoff = min(backoff * 2, 60)
 
+# ── Stall alert ───────────────────────────────────────────────────────────────
+STALL_ALERT_SECS = 5 * 60
+
+
+def _diagnose_stall() -> str:
+    """Ask the node itself whether it still advances."""
+    import urllib.request as _ur
+    from .config import GRAPHQL_URL
+    try:
+        req = _ur.Request(GRAPHQL_URL, data=b"{block(height:-1){header{height timestamp}}}",
+                          headers={"rusk-version": RUSK_VERSION}, method="POST")
+        with _ur.urlopen(req, timeout=8) as r:
+            hdr = json.loads(r.read())["block"]["header"]
+        age = time.time() - float(hdr["timestamp"])
+    except Exception as e:
+        return f"The node does not answer ({type(e).__name__})."
+    if age > STALL_ALERT_SECS:
+        return f"The node itself is stuck at block {hdr['height']} ({age / 3600:.1f} h old)."
+    return f"The node is fine (block {hdr['height']}), only the event stream is silent: restart sozu-dashboard."
+
+
+def _stall_monitor() -> None:
+    """[stall_alert] One message when blocks stop arriving, one when they are back."""
+    started, stalled_since = time.time(), None
+    while _running:
+        time.sleep(30)
+        try:
+            last = _last_block_ts or started
+            if stalled_since is None and time.time() - last > STALL_ALERT_SECS:
+                stalled_since = last
+                diagnosis = _diagnose_stall()
+                _log(f"[rues] STALLED: no block for {int(time.time() - last)}s. {diagnosis}")
+                from .telegram import alert_stream_stalled
+                alert_stream_stalled(int((time.time() - last) / 60), _last_known_height, diagnosis)
+            elif stalled_since is not None and _last_block_ts > stalled_since:
+                mins, stalled_since = int((_last_block_ts - stalled_since) / 60), None
+                _log(f"[rues] blocks are arriving again after {mins} min")
+                from .telegram import alert_stream_recovered
+                alert_stream_recovered(mins, _last_known_height)
+        except Exception as e:
+            _log(f"[rues] stall monitor error: {e}")
+
+
 def start() -> None:
     global _running
     if _running:
         return
     _running = True
+    threading.Thread(target=_stall_monitor, daemon=True, name="rues-stall").start()
     threading.Thread(target=_rues_thread, daemon=True, name="rues").start()
 
 

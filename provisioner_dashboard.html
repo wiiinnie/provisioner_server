@@ -2313,13 +2313,6 @@ async function loadConfig() {
     updateCfgWindowHints()
     document.getElementById('cfg-backfill').value       = _cfg.backfill_blocks ?? 200
     document.getElementById('cfg-node-state-url').value = _cfg.node_state_url || ''
-    // ── Master threshold config ──
-    // Migration: if old master_threshold_pct exists and the new key doesn't,
-    // derive the alert threshold from it (+20 pts, capped at 90).
-    const _oldMthr = _cfg.master_threshold_pct
-    const _alertThr = _cfg.master_alert_threshold_pct ?? (_oldMthr != null ? Math.min(_oldMthr + 20, 90) : 70)
-    document.getElementById('cfg-master-alert-threshold-pct').value = _alertThr
-    document.getElementById('cfg-rotation-floor-pct').value         = _cfg.rotation_floor_pct ?? 20
     document.getElementById('cfg-locked-max-pct').value = _cfg.locked_max_pct != null ? _cfg.locked_max_pct : 2.0
     document.getElementById('cfg-telegram-token').value  = _cfg.telegram_bot_token || ''
     document.getElementById('cfg-telegram-chatid').value = _cfg.telegram_chat_id || ''
@@ -2341,7 +2334,7 @@ async function loadConfig() {
     const _notif = _cfg.notification_settings || {}
     const _alertKeys = [
       "rotation_success","rotation_failed",
-      "master_below_alert_threshold"
+      "automation_stalled","provisioner_slashed"
     ]
     for (const _k of _alertKeys) {
       const _el = document.getElementById(`cfg-notif-${_k}`)
@@ -2371,8 +2364,6 @@ async function saveConfig() {
     snatch_window:        parseInt(document.getElementById('cfg-snatch').value),
     backfill_blocks:      parseInt(document.getElementById('cfg-backfill').value),
     node_state_url:       document.getElementById('cfg-node-state-url').value.trim(),
-    master_alert_threshold_pct: parseFloat(document.getElementById('cfg-master-alert-threshold-pct').value || '70'),
-    rotation_floor_pct:       parseFloat(document.getElementById('cfg-rotation-floor-pct').value || '20'),
       locked_max_pct: parseFloat(document.getElementById('cfg-locked-max-pct').value) || 2.0,
     telegram_chat_id:     document.getElementById('cfg-telegram-chatid').value.trim(),
     min_deposit_dusk:     parseFloat(document.getElementById('cfg-min-deposit').value || '100'),
@@ -2388,7 +2379,8 @@ async function saveConfig() {
     notification_settings: {
       rotation_success:              !!document.getElementById('cfg-notif-rotation_success')?.checked,
       rotation_failed:               !!document.getElementById('cfg-notif-rotation_failed')?.checked,
-      master_below_alert_threshold:  !!document.getElementById('cfg-notif-master_below_alert_threshold')?.checked,
+      automation_stalled:            !!document.getElementById('cfg-notif-automation_stalled')?.checked,
+      provisioner_slashed:           !!document.getElementById('cfg-notif-provisioner_slashed')?.checked,
     },
   }
   // Restart prompt if node_state_url changed
@@ -4227,14 +4219,7 @@ setInterval(() => {
 
 
 
-      <label style="font-size:11px;color:var(--muted);grid-column:1/-1;margin-top:8px;border-top:1px solid var(--border);padding-top:8px;color:var(--cyan);">Master Thresholds</label>
-
-      <label style="font-size:11px;color:var(--muted);">Alert Threshold (%)<br><span style="font-size:10px;color:var(--dim)">TG alert fires when master stake drops below X% of target_master (default 70) — re-fund via manual redistribute</span></label>
-      <input class="modal-input" id="cfg-master-alert-threshold-pct" type="number" step="1" min="1" max="100" style="margin:0;" placeholder="70">
-
-      <label style="font-size:11px;color:var(--muted);">Rotation Floor (%)<br><span style="font-size:10px;color:var(--dim)">rot_active reserved stake = max_capacity × X% (default 20). target_master = 100% − this.</span></label>
-      <input class="modal-input" id="cfg-rotation-floor-pct" type="number" step="1" min="1" max="50" style="margin:0;" placeholder="20">
-
+      <label style="font-size:11px;color:var(--muted);grid-column:1/-1;margin-top:8px;border-top:1px solid var(--border);padding-top:8px;color:var(--cyan);">Slash Cap</label>
 
       <label style="font-size:11px;color:var(--muted);">Slash Cap (% of max active stake)<br>
 <span style="font-size:10px;color:var(--dim)">chain protocol param — auto-synced once per epoch</span></label>
@@ -4258,22 +4243,28 @@ setInterval(() => {
       <label style="font-size:11px;color:var(--muted);">Rotation success</label>
       <div style="display:flex;align-items:center;gap:8px;">
         <input type="checkbox" id="cfg-notif-rotation_success" style="margin:0;">
-        <span style="font-size:10px;color:var(--dim);flex:1;">summary after each successful rotation</span>
+        <span style="font-size:10px;color:var(--dim);flex:1;">one summary per clean rotation</span>
         <button onclick="_testTelegram('rotation_success')" style="font-family:'IBM Plex Mono',monospace;font-size:9px;padding:3px 8px;border:1px solid var(--teal);border-radius:3px;background:transparent;color:var(--teal);cursor:pointer;white-space:nowrap;">test</button>
       </div>
       <label style="font-size:11px;color:var(--muted);">Rotation failed</label>
       <div style="display:flex;align-items:center;gap:8px;">
         <input type="checkbox" id="cfg-notif-rotation_failed" style="margin:0;">
-        <span style="font-size:10px;color:var(--dim);flex:1;">rotation could not complete</span>
+        <span style="font-size:10px;color:var(--dim);flex:1;">failed, skipped, missed, or completed with problems</span>
         <button onclick="_testTelegram('rotation_failed')" style="font-family:'IBM Plex Mono',monospace;font-size:9px;padding:3px 8px;border:1px solid var(--teal);border-radius:3px;background:transparent;color:var(--teal);cursor:pointer;white-space:nowrap;">test</button>
       </div>
 
       <label style="font-size:10px;color:var(--dim);grid-column:1/-1;margin-top:4px;font-style:italic;">— Operator alerts —</label>
-      <label style="font-size:11px;color:var(--muted);">Master below threshold</label>
+      <label style="font-size:11px;color:var(--muted);">Automation stalled</label>
       <div style="display:flex;align-items:center;gap:8px;">
-        <input type="checkbox" id="cfg-notif-master_below_alert_threshold" style="margin:0;">
-        <span style="font-size:10px;color:var(--dim);flex:1;">master stake below alert threshold — re-fund manually</span>
-        <button onclick="_testTelegram('master_below_alert_threshold')" style="font-family:'IBM Plex Mono',monospace;font-size:9px;padding:3px 8px;border:1px solid var(--teal);border-radius:3px;background:transparent;color:var(--teal);cursor:pointer;white-space:nowrap;">test</button>
+        <input type="checkbox" id="cfg-notif-automation_stalled" style="margin:0;">
+        <span style="font-size:10px;color:var(--dim);flex:1;">no blocks for 5 minutes: rotation and deposits are not running</span>
+        <button onclick="_testTelegram('automation_stalled')" style="font-family:'IBM Plex Mono',monospace;font-size:9px;padding:3px 8px;border:1px solid var(--teal);border-radius:3px;background:transparent;color:var(--teal);cursor:pointer;white-space:nowrap;">test</button>
+      </div>
+      <label style="font-size:11px;color:var(--muted);">Provisioner slashed</label>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <input type="checkbox" id="cfg-notif-provisioner_slashed" style="margin:0;">
+        <span style="font-size:10px;color:var(--dim);flex:1;">slash or hard slash of one of our nodes</span>
+        <button onclick="_testTelegram('provisioner_slashed')" style="font-family:'IBM Plex Mono',monospace;font-size:9px;padding:3px 8px;border:1px solid var(--teal);border-radius:3px;background:transparent;color:var(--teal);cursor:pointer;white-space:nowrap;">test</button>
       </div>
 
 

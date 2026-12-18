@@ -129,7 +129,44 @@ def _current_window(block_height: int | None) -> str:
     return "regular"
 
 
+def _own_slashes(decoded) -> list:
+    """Own provisioners in a slash event, as [(idx, DUSK or None)]. Walks the
+    payload instead of assuming a shape: the event carries a list of slashes."""
+    from .config import NODE_INDICES
+    own  = {cfg(f"prov_{i}_address"): i for i in NODE_INDICES if cfg(f"prov_{i}_address")}
+    hits = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            idx = next((own[v] for v in x.values() if isinstance(v, str) and v in own), None)
+            if idx is not None:
+                try:
+                    amount = int(str(x.get("value", x.get("amount")))) / 1e9
+                except ValueError:
+                    amount = None
+                hits.append((idx, amount))
+                return
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+        elif isinstance(x, str) and x in own:
+            hits.append((own[x], None))
+    walk(decoded)
+    return hits
+
+
 def on_event(topic: str, decoded: dict, block_height: int | None = None) -> None:
+    if topic in ("slash", "hard_slash"):   # payload may be a list
+        try:
+            hits = _own_slashes(decoded)
+            if hits:
+                from .telegram import alert_slashed
+                alert_slashed(topic, hits, block_height)
+        except Exception as e:
+            _log(f"[events] on_event({topic}) error: {e}")
+        return
     if not isinstance(decoded, dict):
         return
     try:

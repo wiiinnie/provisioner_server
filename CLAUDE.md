@@ -70,8 +70,8 @@ provisioner_server/
   master pair; rotation + deposit-race own the rotation pair. Mixing them
   caused a real "standby-leakage" bug historically — do not blur the split.
 - **Static masters** `EXTRA_MASTERS = [4, 5, …]` (every index beyond the two
-  pairs): hold a share of the master stake, never rotate, never get the
-  low-stake alert, and are only ever (re)filled as redistribute **landing
+  pairs): hold a share of the master stake, never rotate,
+  and are only ever (re)filled as redistribute **landing
   nodes**. Unstakes front the operator's provisioners in ascending index
   order, so they sit behind prov[0] and keep their stake untouched as long as
   prov[0] holds stake. Re-filling an *active* static master costs 2 epochs
@@ -295,6 +295,17 @@ master stake in the pool through snatch. `_recover_stranded_stake`:
 
 ---
 
+## Telegram — `[epoch_summary]` `[stall_alert]`
+
+- This branch does NOT have `[autostart]`: after a service restart the automation
+  AND the alerts start only with the first page request.
+- One Telegram message per rotation: `_run_rotation` wraps `_rotation_sequence`,
+  `_alert_rotation_failure` collects problems while it runs. Further messages:
+  missed rotation, no blocks for 5 min (+ recovery), own provisioner slashed,
+  redistribution results, slash-cap change. Never alert from the state check.
+
+---
+
 ## Heal — REMOVED
 
 - The automated master-replacement ("heal") state machine was removed entirely
@@ -303,9 +314,8 @@ master stake in the pool through snatch. `_recover_stranded_stake`:
 - What remains of it:
   - `fronting.is_unstake_target_this_epoch` — extracted from heal.py; the only
     heal symbol with a live consumer (redistribute's fronting guard).
-  - The **master low-stake TG alert** (`master_alert_threshold_pct`, alert key
-    `master_below_alert_threshold`) — alert-only, tells the operator to run a
-    manual redistribution.
+  - The master low-stake TG alert was removed too (2026-12-18), with its config
+    keys `master_alert_threshold_pct`, `rotation_floor_pct`, `master_threshold_pct`.
 - Removed config keys (ignored if still present in a VPS's
   `~/.sozu_dashboard_config.json`): `master_heal_enabled`,
   `master_heal_threshold_pct`, `max_harvest_deferrals`,

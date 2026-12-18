@@ -74,6 +74,7 @@ _rotation_state: dict = {
     # sweeper
     "sweeper_candidate_block":  -1,   # block when candidate was recorded
     "snatch_done_epoch":         -1,
+    "missed_check_epoch":      None,  # [epoch_summary] last epoch seen by the missed-rotation check
     "sweeper_candidate_dusk":  0.0,   # pool balance at candidate block
 }
 
@@ -135,15 +136,20 @@ def _rlog_step(msg: str)  -> None: _rlog(msg, ok=None,  level="step")
 def _rlog_info(msg: str)  -> None: _rlog(msg, ok=None,  level="info")
 
 
+# [epoch_summary] While a rotation runs, its problems are collected here and go
+# out with the single end-of-rotation message. None = no rotation running.
+_rotation_problems: list | None = None
+
+
 def _alert_rotation_failure(cur_epoch: int, step: str, detail: str, consequence: str) -> None:
-    """TG-alert a rotation failure (alert_key cooldown dedups repeats). Never raises."""
+    """Report a rotation problem: collected while a rotation runs, otherwise
+    sent right away as this epoch's failure message. Never raises."""
+    if _rotation_problems is not None:
+        _rotation_problems.append((step, detail, consequence))
+        return
     try:
-        from .telegram import alert_rotation_failed
-        alert_rotation_failed(
-            f"Epoch {cur_epoch} — <b>{step}</b>\n\n"
-            f"<b>Detail:</b> {detail}\n"
-            f"<b>Consequence:</b> {consequence}"
-        )
+        from .telegram import alert_rotation_result
+        alert_rotation_result(cur_epoch, "failed", [(step, detail, consequence)], [], None)
     except Exception as _tg_err:
         _rlog_warn(f"tg rotation-failed alert error: {_tg_err}")
 
@@ -228,6 +234,8 @@ def toggle_enabled(pw: str) -> dict:
     with _state_lock:
         enabled = not _rotation_state["enabled"]
         _rotation_state["enabled"] = enabled
+        if enabled:
+            _rotation_state["missed_check_epoch"] = None   # epochs while disabled are not "missed"
         if enabled and _rotation_state["state"] == IDLE:
             _rotation_state["state"] = ROTATING
     _save_state()
@@ -479,6 +487,33 @@ def _detect_and_log_state() -> None:
 
 # ── Main entry point — called from rues.py on block_accepted ─────────────────
 
+def _check_missed_rotation(cur_epoch: int, can_still_rotate: bool) -> None:
+    """[epoch_summary] On the first block of a new epoch, report finished epochs
+    in which no rotation was even attempted. Skipped and failed rotations set
+    last_rotation_epoch too and have sent their own message. Called from several
+    block streams; a lagging one (older epoch) is ignored."""
+    with _state_lock:
+        seen = _rotation_state.get("missed_check_epoch")
+        if seen is None and not can_still_rotate:
+            return                      # enabled too late for this epoch's window
+        if seen is not None and cur_epoch <= seen:
+            return
+        _rotation_state["missed_check_epoch"] = cur_epoch
+        last = _rotation_state["last_rotation_epoch"]
+    _save_state()
+    if seen is None:
+        return
+    first, until = max(last + 1, seen), cur_epoch - 1
+    if first > until:
+        return
+    _rlog_err(f"missed rotation: no rotation attempt in epoch(s) {first}–{until}")
+    try:
+        from .telegram import alert_rotation_missed
+        alert_rotation_missed(first, until)
+    except Exception as _tg_err:
+        _rlog_warn(f"tg missed-rotation alert error: {_tg_err}")
+
+
 def on_block(block_height: int) -> None:
     global _sweep_delta
     _log(f"[rotation] on_block called height={block_height}")
@@ -495,6 +530,8 @@ def on_block(block_height: int) -> None:
     snatch_win = int(cfg("snatch_window")   or 11)
     cur_epoch  = block_height // EPOCH_BLOCKS + 1
     in_rot_win = snatch_win < blk_left <= rot_win
+
+    _check_missed_rotation(cur_epoch, can_still_rotate=blk_left > snatch_win)
 
     # ── Retry pending terminate/deactivate (regular window, every 10 blocks) ──
     with _state_lock:
@@ -758,70 +795,6 @@ def _run_state_check(block_height: int, cur_epoch: int, blk_left: int) -> None:
         inactive = [i for i in rot if nodes.get(i,{}).get("status") == "inactive"]
         tas      = {i: nodes.get(i,{}).get("ta") for i in rot}
         _rlog_info(f"A:{len(active)} M:{len(maturing)} I:{len(inactive)} ta={tas}")
-
-        # ── Master threshold check ────────────────────────────────────────────
-        try:
-            from .assess import _fetch_capacity_cached as _fcc
-            master_idx = _master_idx()
-            if master_idx >= 0:
-                # Alert-only threshold (heal automation removed — refunding the
-                # master is a manual redistribute). Backward-compat: fall back
-                # to old master_threshold_pct. target_master is operator-relative:
-                # bounded by both the protocol ceiling and what the operator's
-                # total redistributable stake can realistically support.
-                cap           = _fcc(_pw())
-                active_max    = cap.get("active_maximum", 0.0)
-                rot_floor_pct = float(cfg("rotation_floor_pct") or 20.0)
-                rotation_floor = active_max * rot_floor_pct / 100.0
-                protocol_ceiling = max(0.0, active_max - rotation_floor)
-
-                # Compute operator total for operator-relative scaling
-                from .assess import _assess_state_cached, compute_operator_total
-                from .pool   import _fast_alloc_pool
-                try:
-                    assessed = _assess_state_cached(0, "")
-                except Exception as _e:
-                    _rlog_warn(f"threshold: assess failed ({_e}) — using empty state")
-                    assessed = {"by_idx": {}}
-                breakdown      = compute_operator_total(assessed, _fast_alloc_pool())
-                operator_total = breakdown["total_dusk"]
-                SEED_DUSK_F    = 1000.0
-                achievable_max = max(0.0, operator_total - rotation_floor - SEED_DUSK_F)
-                target_master  = min(protocol_ceiling, achievable_max)
-
-                alert_pct = float(cfg("master_alert_threshold_pct")
-                                  or cfg("master_threshold_pct")
-                                  or 70.0)
-
-                master_node   = nodes.get(master_idx, {})
-                master_stake  = master_node.get("stake_dusk", 0.0)
-
-                alert_dusk = target_master * alert_pct / 100.0
-
-                master_lux = round(master_stake * 1e9)
-                alert_lux  = round(alert_dusk   * 1e9)
-
-                if master_lux < alert_lux:
-                    _rlog_warn(f"master prov[{master_idx}] stake {master_stake:,.2f} DUSK "
-                               f"< alert threshold {alert_dusk:,.2f} DUSK "
-                               f"({alert_pct:.0f}% of target_master={target_master:,.0f}) — "
-                               f"sending alert")
-                    try:
-                        from .telegram import alert_master_below_threshold
-                        alert_master_below_threshold(
-                            master_idx, master_stake, alert_dusk,
-                            alert_pct, target_master)
-                    except Exception as _tg_err:
-                        _rlog_warn(f"telegram alert error: {_tg_err}")
-                else:
-                    # Condition resolved — reset cooldown so next crossing alerts again
-                    try:
-                        from .telegram import reset_alert
-                        reset_alert("master_below_threshold")
-                    except Exception:
-                        pass
-        except Exception as _thresh_err:
-            _rlog_warn(f"master threshold check error: {_thresh_err}")
 
         # ── Record sweeper candidate (regular window only, sweeper enabled) ──
         # During rotation window, the pool holds freed liquidation stake — don't touch it.
@@ -1107,6 +1080,9 @@ def _precheck_rotation(cur_epoch: int) -> None:
 
         if rot_active_idx is None:
             _rlog_warn(f"pre-check epoch {cur_epoch}: no rot_active (ta=0) — skipping rotation")
+            _alert_rotation_failure(cur_epoch, "rotation skipped: no active rotation node",
+                                    "pre-check found neither rotation node active (or could not read the stakes)",
+                                    "no txs sent this epoch")
             _bump_epoch(cur_epoch)
             return
 
@@ -1125,6 +1101,9 @@ def _precheck_rotation(cur_epoch: int) -> None:
             ta_summary = {i: nodes.get(i,{}).get("ta") for i in rot}
             _rlog_warn(f"pre-check epoch {cur_epoch}: no rot_slave (ta=1) found, "
                        f"ta={ta_summary} — skipping rotation this epoch")
+            _alert_rotation_failure(cur_epoch, "rotation skipped: no maturing rotation node",
+                                    f"epochs until active: {ta_summary}",
+                                    "no txs sent this epoch")
             _bump_epoch(cur_epoch)
             return
 
@@ -1283,7 +1262,7 @@ def _deactivate_maturing(idx: int, nodes: dict) -> None:
 
 # ── A:2 recovery sequence ─────────────────────────────────────────────────────
 
-def _run_rotation_a2(cur_epoch: int, smaller_idx: int, nodes: dict) -> None:
+def _run_rotation_a2(cur_epoch: int, smaller_idx: int, nodes: dict) -> str | None:
     """
     Abnormal A:2 recovery: both rot nodes active, no maturing node.
     Liquidate + terminate the smaller one, re-seed it → back to A:1 M:1 next epoch.
@@ -1432,11 +1411,26 @@ def _run_rotation_a2(cur_epoch: int, smaller_idx: int, nodes: dict) -> None:
             _rlog_warn(f"redistribute preseed hook (A:2) error: {_rd_err}")
     _set_state(ROTATING)
     _bump_epoch(cur_epoch)
+    return "recovered"
 
 
 # ── Main rotation sequence ────────────────────────────────────────────────────
 
 def _run_rotation(cur_epoch: int) -> None:
+    """[epoch_summary] Run the rotation and send its ONE Telegram message."""
+    global _rotation_problems
+    _rotation_problems = []
+    try:
+        outcome = _rotation_sequence(cur_epoch)
+    finally:
+        problems, _rotation_problems = _rotation_problems, None
+    if outcome == "consolidated" and not problems:
+        return   # redistribute has sent its own result
+    _send_rotation_result(cur_epoch, outcome or "failed", problems)
+
+
+def _rotation_sequence(cur_epoch: int) -> str | None:
+    """Returns "complete", "recovered" (A:2), "consolidated", or None if aborted."""
     _set_state(IN_PROGRESS)
     try:
         # ── [redistribute] consolidate hook (epoch N+1) ─────────────────
@@ -1453,7 +1447,7 @@ def _run_rotation(cur_epoch: int) -> None:
                     # Consolidate took over the whole window (liquidated the
                     # rotation pair too) — skip the normal rotation body.
                     _rlog_ok(f"─── consolidate epoch {cur_epoch}: normal rotation skipped ───")
-                    _set_state(ROTATING); _bump_epoch(cur_epoch); return
+                    _set_state(ROTATING); _bump_epoch(cur_epoch); return "consolidated"
         except Exception as _rd_err:
             _rlog_warn(f"redistribute consolidate hook error: {_rd_err}")
 
@@ -1484,8 +1478,7 @@ def _run_rotation(cur_epoch: int) -> None:
             if len(both_active) == 2:
                 stakes = {i: nodes.get(i,{}).get("stake_dusk", 0.0) for i in both_active}
                 smaller_idx = min(stakes, key=stakes.get)
-                _run_rotation_a2(cur_epoch, smaller_idx, nodes)
-                return
+                return _run_rotation_a2(cur_epoch, smaller_idx, nodes)
             _rlog_warn("rotation: no rot_slave (ta=1) and not A:2 — skipping")
             _alert_rotation_failure(cur_epoch, "rotation skipped: no rot_slave (ta=1) node",
                                     "no maturing node to allocate to and not the A:2 pattern",
@@ -1756,74 +1749,7 @@ def _run_rotation(cur_epoch: int) -> None:
                    f"prov[{rot_active_idx}] → ta=1 in 2 epochs")
         _set_state(ROTATING)
         _bump_epoch(cur_epoch)
-
-        # [notification_rework_fresh_state] wait for epoch boundary + invalidate caches so the
-        # TG message reflects POST-boundary ta states. Without this, the message
-        # shows ta=1 ("1 epoch away") for the just-allocated rot_slave even though
-        # the dashboard will show it as ta=0 ("active") a few blocks later when
-        # the epoch transition lands on-chain.
-        try:
-            from .rues   import wait_for_block
-            from .nodes  import get_remote_height
-            from .assess import _invalidate_all_caches
-            _cur_blk = get_remote_height() or 0
-            if _cur_blk:
-                wait_for_block(_cur_blk + 2, timeout=30)
-            _invalidate_all_caches()
-        except Exception as _refresh_err:
-            _rlog_warn(f"rotation success: state refresh failed: {_refresh_err}")
-
-        # [notification_rework] send rotation success summary to telegram
-        try:
-            from .telegram import alert_rotation_success
-            from .config   import NODE_INDICES, MASTER_PAIR, EXTRA_MASTERS
-            st = _assess()
-            nodes = st.get("by_idx", {})
-            master_idx = _master_idx()
-            rot_idx_list = _rot_indices()
-            summaries = []
-            for _n_idx in NODE_INDICES:
-                _n = nodes.get(_n_idx, {})
-                _stake = _n.get("stake_dusk", 0.0)
-                _ta = _n.get("ta", -1)
-                if _stake < 10:
-                    _status = "inactive"
-                elif _ta == 0:
-                    _status = "active"
-                elif _ta == 1:
-                    _status = "1 epoch away"
-                elif _ta == 2:
-                    _status = "2 epochs away"
-                else:
-                    _status = "unknown"
-                if _n_idx == master_idx:
-                    _role = "master"
-                elif _n_idx in MASTER_PAIR:
-                    _role = "standby"
-                elif _n_idx in EXTRA_MASTERS:
-                    _role = "master (static)"   # [six_nodes]
-                elif _n_idx in rot_idx_list:
-                    if _ta == 0:
-                        _role = "rot_active"
-                    elif _ta == 1:
-                        _role = "rot_slave"
-                    elif _ta == 2:
-                        _role = "rot_seeded"
-                    else:
-                        _role = "rotation"
-                else:
-                    _role = "—"
-                summaries.append({
-                    "idx":    _n_idx,
-                    "stake":  _stake,
-                    "role":   _role,
-                    "status": _status,
-                })
-            _pool  = _pool_dusk()
-            _total = sum(s["stake"] for s in summaries) + _pool
-            alert_rotation_success(cur_epoch, summaries, _pool, _total)
-        except Exception as _notif_err:
-            _rlog_warn(f"rotation success notification failed: {_notif_err}")
+        return "complete"
 
     except Exception as e:
         _rlog_err(f"rotation sequence error: {e}")
@@ -1831,6 +1757,46 @@ def _run_rotation(cur_epoch: int) -> None:
                                 "rotation incomplete this epoch — check the rotation log and node states")
         _set_state(ROTATING)
         _bump_epoch(cur_epoch)
+        return None
+
+
+def _send_rotation_result(cur_epoch: int, outcome: str, problems: list) -> None:
+    """Assess the nodes after the rotation and send the result. Never raises."""
+    summaries, pool = [], None
+    try:
+        from .rues   import wait_for_block
+        from .nodes  import get_remote_height
+        from .assess import _invalidate_all_caches
+        from .config import NODE_INDICES, MASTER_PAIR, EXTRA_MASTERS
+        # Let the last tx settle so the message shows the state after it.
+        _cur_blk = get_remote_height() or 0
+        if _cur_blk:
+            wait_for_block(_cur_blk + 2, timeout=30)
+        _invalidate_all_caches()
+        st = _assess()
+        # A failed stake-info reads as "all inactive": leave the table out then.
+        if st.get("epoch") is not None:
+            nodes, master_idx, rot = st.get("by_idx", {}), _master_idx(), _rot_indices()
+            for i in NODE_INDICES:
+                n     = nodes.get(i, {})
+                stake = n.get("stake_dusk", 0.0)
+                ta    = n.get("ta")
+                if i == master_idx:      role = "master"
+                elif i in MASTER_PAIR:   role = "standby"
+                elif i in EXTRA_MASTERS: role = "static"
+                elif i in rot:           role = "rotation"
+                else:                    role = "-"
+                status = ("empty" if n.get("status") == "inactive" else
+                          {0: "active", 1: "active next epoch", 2: "active in 2 epochs"}.get(ta, "unknown"))
+                summaries.append({"idx": i, "stake": stake, "role": role, "status": status})
+            pool = _pool_dusk()
+    except Exception as _err:
+        _rlog_warn(f"rotation summary: could not read the node states: {_err}")
+    try:
+        from .telegram import alert_rotation_result
+        alert_rotation_result(cur_epoch, outcome, problems, summaries, pool)
+    except Exception as _err:
+        _rlog_warn(f"rotation summary: telegram error: {_err}")
 
 
 # ── Retry helpers ─────────────────────────────────────────────────────────────
