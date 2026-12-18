@@ -192,17 +192,15 @@ _CONFIG_DEFAULTS = {
     "snatch_window":           11,
     "backfill_blocks":         200,
     "master_idx":              -1,
-    "master_alert_threshold_pct":  70.0,  # TG alert at X% of target_master
-    "rotation_floor_pct":          20.0,  # rot_active target = max_cap × X %
     "locked_max_pct":              2.0,  # max combined locked stake as % of active_maximum (auto-synced from chain once per epoch)
-    "master_threshold_pct":    15.0,   # alert when prov0 stake < X% of active_maximum
     "telegram_bot_token":      "",
     "telegram_chat_id":        "",
     # [notification_rework] per-alert enable/disable toggles
     "notification_settings": {
-        "master_below_alert_threshold": True,
-        "rotation_failed":              True,
-        "rotation_success":             True,
+        "rotation_success":    True,   # one summary per clean rotation
+        "rotation_failed":     True,   # failed / skipped / missed / with problems
+        "automation_stalled":  True,   # no blocks received for 5 minutes
+        "provisioner_slashed": True,
     },
     "min_deposit_dusk":        100.0,
     "snatch_min_deposit_dusk": 100.0,

@@ -251,8 +251,7 @@ def set_config():
                   "sweeper_delay_blocks", "deposit_pause_pre_rotation_blocks",
                   "rues_log_retention_hours")  # [config_whitelist_fix] [log24h]
     bool_keys  = ("sweeper_enabled", "deposit_race_paused", "redistribute_preseed_on_a2",)  # [deposit_race_pause] [config_whitelist_fix]
-    float_keys = ("min_deposit_dusk","snatch_min_deposit_dusk","master_threshold_pct", "locked_max_pct",
-                  "master_alert_threshold_pct","rotation_floor_pct")  # [config_whitelist_fix]
+    float_keys = ("min_deposit_dusk","snatch_min_deposit_dusk","locked_max_pct")  # [config_whitelist_fix]
     str_keys   = ("contract_address","stake_contract_id","operator_address",) + _prov_addr_keys + _node_log_keys + (
                   "telegram_bot_token","telegram_chat_id","node_state_url")
     for k in int_keys:
@@ -266,18 +265,6 @@ def set_config():
                             "error": f"node_count must be between {MIN_NODE_COUNT} and {MAX_NODE_COUNT} (got {v})"}), 400
     for k in float_keys:
         if k in data: current[k] = float(data[k])
-
-    # ── Validate rotation_floor_pct: must be in [5, 50] range ────────────────
-    # Below 5%: rotation pair underfunded, can't earn meaningfully or rotate.
-    # Above 50%: master loses primacy, target_master would be smaller than
-    #            rotation pair's own allocation, breaking the threshold logic.
-    if "rotation_floor_pct" in current:
-        v = float(current["rotation_floor_pct"])
-        if v < 5.0 or v > 50.0:
-            return jsonify({
-                "ok": False,
-                "error": f"rotation_floor_pct must be between 5 and 50 (got {v})"
-            }), 400
 
     # ── Validate sweeper_delay_blocks: must be in [10, 500] range ────────────
     # Below 10: sub-cadence delays are rounded up to STATE_CHECK_BLOCKS anyway.
@@ -344,9 +331,9 @@ def telegram_test():
         ok = send(msg, alert_key=alert_key)
         if ok:
             return jsonify({"ok": True, "error": None})
-        # send() returns False if: no Telegram config / alert disabled / cooldown / API error
+        # send() returns False if: no Telegram config / alert disabled / API error
         if alert_key:
-            err = "send returned False (alert may be disabled in config, or in cooldown)"
+            err = "send returned False (alert may be disabled in the saved config)"
         else:
             err = "send returned False (no Telegram config?)"
         return jsonify({"ok": False, "error": err})
