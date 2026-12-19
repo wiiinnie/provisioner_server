@@ -6,6 +6,7 @@ All other modules import from here.  No imports from sibling modules.
 import json
 import os
 import re
+import shutil
 import threading
 import logging
 from datetime import datetime
@@ -215,16 +216,31 @@ _CONFIG_DEFAULTS = {
 
 _cfg: dict       = {}
 _cfg_mtime: float = 0.0
+_cfg_lock = threading.RLock()  # [atomic_config] one load or save at a time
 
 def _load_config() -> dict:
+    with _cfg_lock:
+        return _load_config_locked()
+
+
+def _load_config_locked() -> dict:
     global _cfg, _cfg_mtime
     stored = {}
     if os.path.exists(_CONFIG_PATH):
         try:
+            mtime = os.path.getmtime(_CONFIG_PATH)
             with open(_CONFIG_PATH) as f:
                 stored = json.load(f)
-            _cfg_mtime = os.path.getmtime(_CONFIG_PATH)
-        except Exception:
+            if not isinstance(stored, dict):
+                raise ValueError("not a JSON object")
+            _cfg_mtime = mtime
+        except Exception as e:
+            # [atomic_config] Never swap a working config for the defaults: the
+            # next save would write them to disk (testnet 2026-12-18 lost its
+            # operator address and nodes 4/5 that way).
+            if _cfg:
+                return _cfg
+            _log(f"[config] ERROR: {_CONFIG_PATH} unreadable ({e}) — running on defaults")
             stored = {}
     merged = {**_CONFIG_DEFAULTS, **stored}
     # Fixup stale defaults from old versions
@@ -251,11 +267,21 @@ def _node_count_of(conf: dict) -> int:
     return max(MIN_NODE_COUNT, min(MAX_NODE_COUNT, n))
 
 def _save_config(data: dict) -> None:
+    """[atomic_config] Write a temp file and rename it into place, so neither a
+    concurrent read nor a full disk can leave an empty or partial config."""
     global _cfg, _cfg_mtime
-    _cfg = {**_CONFIG_DEFAULTS, **data}
-    with open(_CONFIG_PATH, "w") as f:
-        json.dump(_cfg, f, indent=2)
-    _cfg_mtime = os.path.getmtime(_CONFIG_PATH)
+    with _cfg_lock:
+        new = {**_CONFIG_DEFAULTS, **data}
+        tmp = f"{_CONFIG_PATH}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(new, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(_CONFIG_PATH):
+            shutil.copymode(_CONFIG_PATH, tmp)
+        os.replace(tmp, _CONFIG_PATH)
+        _cfg = new
+        _cfg_mtime = os.path.getmtime(_CONFIG_PATH)
 
 def cfg(key: str):
     global _cfg_mtime
