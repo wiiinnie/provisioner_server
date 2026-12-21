@@ -1430,7 +1430,9 @@ def _run_rotation_a2(cur_epoch: int, smaller_idx: int, nodes: dict) -> str | Non
 # ── Main rotation sequence ────────────────────────────────────────────────────
 
 def _run_rotation(cur_epoch: int) -> None:
-    """[epoch_summary] Run the rotation and send its ONE Telegram message."""
+    """[epoch_summary] Run the rotation and report it on Telegram.
+    Problems go out right away (the operator may still act before the snatch
+    window); the node table follows at the start of the next epoch."""
     global _rotation_problems
     _rotation_problems = []
     try:
@@ -1439,7 +1441,15 @@ def _run_rotation(cur_epoch: int) -> None:
         problems, _rotation_problems = _rotation_problems, None
     if outcome == "consolidated" and not problems:
         return   # redistribute has sent its own result
-    _send_rotation_result(cur_epoch, outcome or "failed", problems)
+    outcome = outcome or "failed"
+    if problems or outcome == "failed":
+        try:
+            from .telegram import alert_rotation_result
+            alert_rotation_result(cur_epoch, outcome, problems, [], None)
+        except Exception as _err:
+            _rlog_warn(f"rotation summary: telegram error: {_err}")
+        outcome = "status"
+    _send_epoch_start_report(cur_epoch, outcome)
 
 
 def _rotation_sequence(cur_epoch: int) -> str | None:
@@ -1773,18 +1783,36 @@ def _rotation_sequence(cur_epoch: int) -> str | None:
         return None
 
 
-def _send_rotation_result(cur_epoch: int, outcome: str, problems: list) -> None:
-    """Assess the nodes after the rotation and send the result. Never raises."""
-    summaries, pool = [], None
+# [epoch_start_report] ─────────────────────────────────────────────────────────
+def _wait_for_next_epoch(cur_epoch: int) -> bool:
+    """Block until the epoch after cur_epoch has started AND the wallet reports
+    it: in the first block of an epoch stake-info still shows the old one."""
+    from .rues  import wait_for_block
+    from .nodes import get_remote_height
+    boundary  = cur_epoch * EPOCH_BLOCKS          # first block of cur_epoch + 1
+    height    = get_remote_height() or 0
+    # Rotation ended late, already past the boundary: nothing to compare with.
+    old_epoch = _assess().get("epoch") if height < boundary else None
+    if height < boundary + 2 and not wait_for_block(boundary + 2, timeout=1800):
+        return False
+    for _ in range(10):
+        epoch = _assess().get("epoch")
+        if epoch is not None and (old_epoch is None or epoch > old_epoch):
+            return True
+        time.sleep(10)
+    return False
+
+
+def _send_epoch_start_report(cur_epoch: int, outcome: str) -> None:
+    """Send the node table as of the start of epoch cur_epoch + 1. Runs in the
+    rotation's own thread, after the automation has resumed. Never raises."""
+    summaries, pool, in_new_epoch = [], None, False
     try:
-        from .rues   import wait_for_block
-        from .nodes  import get_remote_height
         from .assess import _invalidate_all_caches
         from .config import NODE_INDICES, MASTER_PAIR, EXTRA_MASTERS
-        # Let the last tx settle so the message shows the state after it.
-        _cur_blk = get_remote_height() or 0
-        if _cur_blk:
-            wait_for_block(_cur_blk + 2, timeout=30)
+        in_new_epoch = _wait_for_next_epoch(cur_epoch)
+        if not in_new_epoch:
+            _rlog_warn("rotation summary: epoch change not seen — reporting the current state")
         _invalidate_all_caches()
         st = _assess()
         # A failed stake-info reads as "all inactive": leave the table out then.
@@ -1800,14 +1828,15 @@ def _send_rotation_result(cur_epoch: int, outcome: str, problems: list) -> None:
                 elif i in rot:           role = "rotation"
                 else:                    role = "-"
                 status = ("empty" if n.get("status") == "inactive" else
-                          {0: "active", 1: "active next epoch", 2: "active in 2 epochs"}.get(ta, "unknown"))
+                          {0: "active", 1: "active in 1 epoch", 2: "active in 2 epochs"}.get(ta, "unknown"))
                 summaries.append({"idx": i, "stake": stake, "role": role, "status": status})
             pool = _pool_dusk()
     except Exception as _err:
         _rlog_warn(f"rotation summary: could not read the node states: {_err}")
     try:
         from .telegram import alert_rotation_result
-        alert_rotation_result(cur_epoch, outcome, problems, summaries, pool)
+        alert_rotation_result(cur_epoch, outcome, [], summaries, pool,
+                              state_epoch=cur_epoch + 1 if in_new_epoch else None)
     except Exception as _err:
         _rlog_warn(f"rotation summary: telegram error: {_err}")
 

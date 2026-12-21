@@ -1,7 +1,8 @@
 # lib/telegram.py — TG alert helpers
 #
-# [epoch_summary] At most one rotation message per epoch: the rotation collects
-# its problems and sends ONE result at the end (see rotation._run_rotation).
+# [epoch_summary] One rotation message per epoch, sent at the start of the next
+# epoch with the node table ([epoch_start_report]). Only a rotation with problems
+# sends two: the problems right away, the table at the epoch start.
 # Everything else is event-driven and rare: redistribution results, slashes,
 # a stalled block stream, a changed slash cap.
 import html
@@ -61,6 +62,7 @@ _ROTATION_TITLES = {
     ("complete",  True):  "⚠️ <b>Rotation complete, with problems</b>",
     ("recovered", False): "♻️ <b>Rotation pair repaired</b>",
     ("recovered", True):  "⚠️ <b>Rotation pair repaired, with problems</b>",
+    ("status",    False): "📋 <b>State after the rotation</b>",
 }
 
 
@@ -70,8 +72,10 @@ def alert_rotation_result(
         problems: list,
         node_summaries: list,
         pool_dusk: float | None,
+        state_epoch: int | None = None,
 ) -> None:
-    """outcome: "complete" | "recovered" | "failed".
+    """outcome: "complete" | "recovered" | "failed" | "status" (table that
+    follows a problem message). state_epoch: epoch whose start the table shows.
     problems: [(step, detail, consequence)].
     node_summaries: [{idx, stake, role, status}], may be empty."""
     title = _ROTATION_TITLES.get((outcome, bool(problems)), "🔴 <b>Rotation failed</b>")
@@ -85,13 +89,14 @@ def alert_rotation_result(
         lines += ["", f"<b>{html.escape(str(step))}</b>",
                   html.escape(str(detail)), f"→ {html.escape(str(consequence))}"]
     if node_summaries:
-        lines.append("")
+        lines += ["", f"State at the start of epoch {state_epoch}:" if state_epoch else
+                  "Current state (epoch change not confirmed):"]
         rows = [f"{n['idx']} {n['stake']:>11,.0f}  {n['role']}, {n['status']}" for n in node_summaries]
         if pool_dusk is not None:
             total = sum(n["stake"] for n in node_summaries) + pool_dusk
             rows += [f"P {pool_dusk:>11,.0f}  pool", f"Σ {total:>11,.0f}  DUSK"]
         lines.append("<pre>" + html.escape("\n".join(rows)) + "</pre>")
-    key = "rotation_success" if outcome != "failed" and not problems else "rotation_failed"
+    key = "rotation_success" if outcome in ("complete", "recovered") and not problems else "rotation_failed"
     send_async("\n".join(lines), alert_key=key)
 
 

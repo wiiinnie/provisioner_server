@@ -301,7 +301,11 @@ master stake in the pool through snatch. `_recover_stranded_stake`:
   on the first page request. Unattended restarts (~06:00, apt upgrades) had left
   it dead until somebody opened the dashboard (mainnet epochs 2766, 2802).
 - One Telegram message per rotation: `_run_rotation` wraps `_rotation_sequence`,
-  `_alert_rotation_failure` collects problems while it runs. Further messages:
+  `_alert_rotation_failure` collects problems while it runs. It is sent at the
+  START OF THE NEXT EPOCH with the node table (`[epoch_start_report]`); problems
+  go out at once, the table then follows separately. In the first block of an
+  epoch stake-info still reports the old epoch, hence the wait. A service restart
+  between rotation and epoch start loses that message. Further messages:
   missed rotation, no blocks for 5 min (+ recovery), own provisioner slashed,
   redistribution results, slash-cap change. Never alert from the state check.
 
