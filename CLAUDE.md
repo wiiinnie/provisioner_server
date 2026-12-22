@@ -305,7 +305,9 @@ master stake in the pool through snatch. `_recover_stranded_stake`:
   START OF THE NEXT EPOCH with the node table (`[epoch_start_report]`); problems
   go out at once, the table then follows separately. In the first block of an
   epoch stake-info still reports the old epoch, hence the wait. A service restart
-  between rotation and epoch start loses that message. Further messages:
+  between rotation and epoch start loses that message. While a redistribution is
+  armed/preseeded the message ends with its state and last reason
+  (`redistribute.status_line`, `_note`, marker `[rd_status_line]`). Further messages:
   missed rotation, no blocks for 5 min (+ recovery), own provisioner slashed,
   redistribution results, slash-cap change. Never alert from the state check.
 

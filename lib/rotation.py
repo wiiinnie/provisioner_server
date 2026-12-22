@@ -1835,8 +1835,15 @@ def _send_epoch_start_report(cur_epoch: int, outcome: str) -> None:
         _rlog_warn(f"rotation summary: could not read the node states: {_err}")
     try:
         from .telegram import alert_rotation_result
+        rd_line = None
+        try:
+            from .redistribute import status_line
+            rd_line = status_line()
+        except Exception as _rd_err:
+            _rlog_warn(f"rotation summary: redistribute status unavailable: {_rd_err}")
         alert_rotation_result(cur_epoch, outcome, [], summaries, pool,
-                              state_epoch=cur_epoch + 1 if in_new_epoch else None)
+                              state_epoch=cur_epoch + 1 if in_new_epoch else None,
+                              redistribution=rd_line)
     except Exception as _err:
         _rlog_warn(f"rotation summary: telegram error: {_err}")
 

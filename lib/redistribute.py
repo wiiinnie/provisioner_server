@@ -156,6 +156,18 @@ def _rdlog_step(m): _rdlog(m, "step")
 def _rdlog_info(m): _rdlog(m, "info")
 
 
+def _note(msg: str) -> None:
+    """[rd_status_line] Remember why the redistribution is waiting; the rotation
+    message shows it (status_line)."""
+    with _rd_state_lock:
+        _rd_state["status_msg"] = msg
+    _save_state()
+
+
+def _rdlog_defer(m):     _rdlog_warn(m); _note(m)
+def _rdlog_defer_err(m): _rdlog_err(m);  _note(m)
+
+
 # ── Persistence ───────────────────────────────────────────────────────────────
 def _save_state() -> None:
     try:
@@ -198,6 +210,18 @@ def get_status() -> dict:
         log = list(_rd_log)[:100]
     state["shares"] = {str(k): v for k, v in (state.get("shares") or {}).items()}
     return {**state, "log": log}
+
+
+def status_line() -> str | None:
+    """[rd_status_line] One line for the rotation's Telegram message, None when idle."""
+    with _rd_state_lock:
+        state, msg = _rd_state.get("state"), _rd_state.get("status_msg") or ""
+        target, landing = _rd_state.get("target_dusk"), list(_rd_state.get("landing") or [])
+    if state in (IDLE, DONE, None):
+        return None
+    head = f"{state}, target {float(target or 0):,.0f} DUSK, landing prov{landing}"
+    # the arm message repeats target and landing: show the head only
+    return f"{head}: {msg}" if msg and not msg.startswith(state) else head
 
 
 def reset() -> None:
@@ -592,7 +616,7 @@ def wants_preseed(cur_epoch: int) -> bool:
         nodes = st.get("by_idx", {})
         cur_master_idx = R._master_idx()
         if cur_master_idx not in MASTER_PAIR:
-            _rdlog_warn(f"preseed check: master_idx {cur_master_idx} not in MASTER_PAIR — deferring")
+            _rdlog_defer(f"preseed check: master_idx {cur_master_idx} not in MASTER_PAIR — deferring")
             return False
 
         with _rd_state_lock:
@@ -600,12 +624,12 @@ def wants_preseed(cur_epoch: int) -> bool:
         try:
             landing, hop_idx = validate_landing(landing, cur_master_idx)
         except ValueError as ve:
-            _rdlog_warn(f"preseed check: landing invalid for master prov[{cur_master_idx}] ({ve}) — deferring")
+            _rdlog_defer(f"preseed check: landing invalid for master prov[{cur_master_idx}] ({ve}) — deferring")
             return False
 
         unreg = _unregistered(landing, nodes)
         if unreg:
-            _rdlog_warn(f"preseed: landing prov{unreg} not registered with the operator "
+            _rdlog_defer(f"preseed: landing prov{unreg} not registered with the operator "
                         f"(pool add-provisioner) — deferring, the seed would revert")
             return False
 
@@ -613,7 +637,7 @@ def wants_preseed(cur_epoch: int) -> bool:
         for i in landing:
             st_i = nodes.get(i, {}).get("status")
             if st_i != "inactive":
-                _rdlog_warn(f"preseed: landing prov[{i}] is '{st_i}', expected inactive — "
+                _rdlog_defer(f"preseed: landing prov[{i}] is '{st_i}', expected inactive — "
                             f"deferring (free it first)")
                 return False
 
@@ -624,7 +648,7 @@ def wants_preseed(cur_epoch: int) -> bool:
             try:
                 from .fronting import is_unstake_target_this_epoch
                 if is_unstake_target_this_epoch(cur_epoch):
-                    _rdlog_warn(f"preseed deferred: prov{exposed} sit ahead of the master in the "
+                    _rdlog_defer(f"preseed deferred: prov{exposed} sit ahead of the master in the "
                                 f"fronting order and we are the unstake target this epoch — the 1k "
                                 f"seed would be eaten. Waiting for a clear epoch.")
                     return False
@@ -638,7 +662,7 @@ def wants_preseed(cur_epoch: int) -> bool:
             _rd_state["landing"]        = list(landing)
         return True
     except Exception as e:
-        _rdlog_warn(f"preseed check error: {e} — deferring")
+        _rdlog_defer(f"preseed check error: {e} — deferring")
         return False
 
 
@@ -683,7 +707,7 @@ def perform_preseed(cur_epoch: int) -> None:
     # Capacity guard — seeding adds SEED_DUSK per node to active_current (maturing counts).
     cap = _capacity(R._pw())
     if _active_headroom_dusk(cap) < need:
-        _rdlog_err(f"perform_preseed: only {_active_headroom_dusk(cap):.0f} DUSK active headroom "
+        _rdlog_defer_err(f"perform_preseed: only {_active_headroom_dusk(cap):.0f} DUSK active headroom "
                    f"< {need:.0f} seed(s) — cannot pre-seed, staying ARMED")
         return
 
@@ -735,7 +759,7 @@ def perform_preseed(cur_epoch: int) -> None:
                 _rdlog_err(f"pre-seed prov[{i}]: not seeded on-chain after timeout")
 
     if not seeded:
-        _rdlog_err("pre-seed: no landing node seeded — staying ARMED, will retry next window")
+        _rdlog_defer_err("pre-seed: no landing node seeded — staying ARMED, will retry next window")
         _tg("alert_info", f"❌ Redistribution pre-seed failed on every landing node prov{landing}. "
                           f"Still ARMED, retries next window.")
         return
@@ -864,10 +888,10 @@ def wants_consolidate(cur_epoch: int) -> bool:
         if lost:
             _lost_seed_retry(cur_epoch, nodes, tas)
         else:
-            _rdlog_warn(f"consolidate hold: landing ta={tas} — waiting one more epoch for ta==1")
+            _rdlog_defer(f"consolidate hold: landing ta={tas} — waiting one more epoch for ta==1")
         return False
     except Exception as e:
-        _rdlog_warn(f"consolidate check error: {e} — holding")
+        _rdlog_defer(f"consolidate check error: {e} — holding")
         return False
 
 
@@ -968,7 +992,7 @@ def perform_consolidate(cur_epoch: int) -> bool:
             # [reseed_retry] a seed vanished between the check and now
             _lost_seed_retry(cur_epoch, nodes, tas)
         else:
-            _rdlog_warn(f"consolidate hold: landing ta={tas} at execute time — waiting one more epoch")
+            _rdlog_defer(f"consolidate hold: landing ta={tas} at execute time — waiting one more epoch")
         return False
 
     # ── Guard 2: snatch-window time budget ───────────────────────────────────
@@ -982,7 +1006,7 @@ def perform_consolidate(cur_epoch: int) -> bool:
         blk_left   = R.EPOCH_BLOCKS - (blk_now % R.EPOCH_BLOCKS)
         snatch_win = int(cfg("snatch_window") or 11)
         if blk_left <= snatch_win + 20:
-            _rdlog_warn(f"consolidate deferred: blk_left={blk_left} too close to snatch "
+            _rdlog_defer(f"consolidate deferred: blk_left={blk_left} too close to snatch "
                         f"({snatch_win}) for the full sequence — retrying next window "
                         f"(master untouched)")
             return False
@@ -1000,7 +1024,7 @@ def perform_consolidate(cur_epoch: int) -> bool:
     # If it isn't, don't touch the master — let normal rotation handle the odd
     # state this epoch and retry the consolidate next window.
     if rot_active_idx is None or rot_slave_idx is None:
-        _rdlog_warn(f"consolidate: rotation pair not in expected shape "
+        _rdlog_defer(f"consolidate: rotation pair not in expected shape "
                     f"(rot_active={rot_active_idx}, rot_slave={rot_slave_idx}) — deferring to "
                     f"normal rotation this epoch, master untouched")
         return False

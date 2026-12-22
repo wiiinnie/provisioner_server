@@ -73,9 +73,11 @@ def alert_rotation_result(
         node_summaries: list,
         pool_dusk: float | None,
         state_epoch: int | None = None,
+        redistribution: str | None = None,
 ) -> None:
     """outcome: "complete" | "recovered" | "failed" | "status" (table that
     follows a problem message). state_epoch: epoch whose start the table shows.
+    redistribution: [rd_status_line] where an armed redistribution stands.
     problems: [(step, detail, consequence)].
     node_summaries: [{idx, stake, role, status}], may be empty."""
     title = _ROTATION_TITLES.get((outcome, bool(problems)), "🔴 <b>Rotation failed</b>")
@@ -96,6 +98,8 @@ def alert_rotation_result(
             total = sum(n["stake"] for n in node_summaries) + pool_dusk
             rows += [f"P {pool_dusk:>11,.0f}  pool", f"Σ {total:>11,.0f}  DUSK"]
         lines.append("<pre>" + html.escape("\n".join(rows)) + "</pre>")
+    if redistribution:
+        lines += ["", f"🔀 <b>Redistribution</b> · {html.escape(redistribution)}"]
     key = "rotation_success" if outcome in ("complete", "recovered") and not problems else "rotation_failed"
     send_async("\n".join(lines), alert_key=key)
 
