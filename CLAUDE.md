@@ -307,6 +307,17 @@ master stake in the pool through snatch. `_recover_stranded_stake`:
 
 ---
 
+## Dashboard login — `[login_guard]`
+
+- `lib/loginguard.py`: 3 different wrong logins from one address block it for
+  5 min, then 15, 60, 240, 1440. Per address (IPv6 /64), never per user name.
+  The same wrong login repeated counts once (open tabs after a password change).
+  In memory: `systemctl restart sozu-dashboard` lifts all blocks.
+- The login belongs in `/etc/sozu-dashboard/login.env` (root, 0600), loaded with
+  `EnvironmentFile=`, not in the world-readable unit file.
+
+---
+
 ## Heal — REMOVED
 
 - The automated master-replacement ("heal") state machine was removed entirely

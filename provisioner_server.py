@@ -12,6 +12,7 @@ import secrets
 
 from flask import Flask, Response, request
 
+from lib import loginguard
 from lib.config import (
     _log, configure_werkzeug_logger,
     NETWORK, CONTRACT_ID, WALLET_PATH, PORT,
@@ -51,12 +52,26 @@ def _check_auth(username: str, password: str) -> bool:
 
 @app.before_request
 def _global_auth():
-    if not _AUTH_ENABLED or request.method == "OPTIONS":
+    # No exemption for OPTIONS: it only served CORS preflights, and it let
+    # strangers list the API routes.
+    if not _AUTH_ENABLED:
         return
-    auth = request.authorization
-    if not auth or not _check_auth(auth.username, auth.password):
-        return Response("Authentication required.", 401,
-                        {"WWW-Authenticate": 'Basic realm="SOZU Dashboard"'})
+    # [login_guard] repeated wrong logins block the address for a while
+    wait = loginguard.blocked_for(request.remote_addr)
+    if not wait:
+        auth = request.authorization
+        # username/password are None for a malformed or non-Basic header
+        user, pw = (auth.username, auth.password) if auth else (None, None)
+        if user is not None and pw is not None:
+            if _check_auth(user, pw):
+                loginguard.succeeded(request.remote_addr)
+                return
+            wait = loginguard.failed(request.remote_addr, user, pw)
+    if wait:
+        return Response(f"Too many failed logins. Try again in {-(-wait // 60)} min.", 429,
+                        {"Retry-After": str(wait)})
+    return Response("Authentication required.", 401,
+                    {"WWW-Authenticate": 'Basic realm="SOZU Dashboard"'})
 
 
 from lib.routes.system    import bp as system_bp

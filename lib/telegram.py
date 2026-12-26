@@ -128,6 +128,14 @@ def alert_slashed(kind: str, hits: list, block_height: int | None) -> None:
                alert_key="provisioner_slashed")
 
 
+def alert_login_blocked(client: str, minutes: int, level: int) -> None:
+    """[login_guard] An address was blocked after repeated wrong logins."""
+    send_async(f"🔒 <b>Dashboard login blocked</b>\n{html.escape(client)}: too many wrong logins, "
+               f"blocked for {minutes} min (block {level}).\n"
+               f"Further blocks in the next 30 min are only in the log.",
+               alert_key="login_blocked")
+
+
 def alert_info(message: str) -> None:
     """Plain message, always sent (redistribution results)."""
     send_async(f"ℹ️ <b>SOZU</b>\n\n{message}")
