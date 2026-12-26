@@ -521,6 +521,32 @@
   }
   .prov-card.collapsed .prov-details { display: none; }
   .prov-card:not(.collapsed) .prov-header-row { margin-bottom: 4px; }
+
+  /* ── [node_groups] one tinted, collapsible panel per node group ── */
+  #prov-cards-list { display:flex;flex-direction:column;gap:10px;padding:10px; }
+  .prov-group { --g-text:#93a5b6;--g-bg:#10161d;--g-card:#171f28;--g-line:#2b3844;
+    flex-shrink:0;background:var(--g-bg);border:1px solid var(--g-line);border-radius:6px; }
+  .prov-group[data-group="master"]   { --g-text:#7db8ff;--g-bg:#0e1d33;--g-card:#142943;--g-line:#2a4d7a; }
+  .prov-group[data-group="rotation"] { --g-text:#c3a6ff;--g-bg:#1c1433;--g-card:#281d47;--g-line:#4c3a80; }
+  .prov-group-toggle {
+    display:flex;align-items:center;gap:10px;width:100%;padding:9px 20px 9px 10px;
+    background:transparent;border:none;border-radius:6px;cursor:pointer;text-align:left;
+    font-family:inherit;font-size:11px;font-weight:600;color:var(--g-text);
+  }
+  .prov-group-toggle:focus-visible { outline:1px solid var(--g-text);outline-offset:-1px; }
+  .prov-group-nodes { flex:1;display:flex;flex-wrap:wrap;gap:2px 10px;font-family:'IBM Plex Mono',monospace;font-size:10px;font-weight:400; }
+  .prov-group:not(.collapsed) .prov-group-nodes > * { display:none; }
+  .prov-group-nodes .active   { color:var(--green); }
+  .prov-group-nodes .maturing { color:var(--yellow); }
+  .prov-group-nodes .seeded   { color:var(--cyan); }
+  .prov-group-nodes .inactive { color:#93a5b6; }
+  .prov-group-total { font-family:'IBM Plex Mono',monospace;font-size:10px;font-weight:400;color:var(--text);white-space:nowrap; }
+  .prov-group-chevron { font-size:9px;width:12px;text-align:center;flex-shrink:0; }
+  .prov-group-body { padding:0 10px 5px; }
+  .prov-group.collapsed .prov-group-body { display:none; }
+  .prov-group .prov-node-header { padding:0 0 4px;font-size:9px;text-transform:uppercase;letter-spacing:.1em;color:#93a5b6;display:flex;align-items:center; }
+  .prov-group .prov-card { background:var(--g-card);border-color:var(--g-line); }
+  .prov-group .prov-status.inactive, .prov-group .prov-chevron { color:#6d8296; }
 </style>
 </head>
 <body>
@@ -1325,16 +1351,62 @@ function _toggleCard(idx) {
   if (chev) chev.textContent = card.classList.contains('collapsed') ? '▶' : '▼'
 }
 
+// ── [node_groups] NODE GROUPS ────────────────────────────────────────────────
+// Mirrors config.py: MASTER_PAIR = (0, 1), ROTATION_PAIR = (2, 3), static
+// masters 4+. A group collapses as one; its header then lists its nodes.
+const _NODE_GROUPS = { master: 'Master pair', rotation: 'Rotation pair', static: 'Static masters' }
+function _nodeGroup(idx) { return idx <= 1 ? 'master' : idx <= 3 ? 'rotation' : 'static' }
+let _collapsedGroups = new Set()
+try { _collapsedGroups = new Set(JSON.parse(localStorage.getItem('prov_groups_collapsed') || '[]')) } catch (e) {}
+const _nodeSummary = {}  // idx → {cls, sym, dusk} of the last rendered card
+
+function _toggleGroup(group) {
+  const el = document.getElementById(`prov-group-${group}`)
+  if (!el) return
+  const closed = !_collapsedGroups.has(group)
+  if (closed) _collapsedGroups.add(group)
+  else _collapsedGroups.delete(group)
+  try { localStorage.setItem('prov_groups_collapsed', JSON.stringify([..._collapsedGroups])) } catch (e) {}
+  el.classList.toggle('collapsed', closed)
+  el.querySelector('.prov-group-toggle').setAttribute('aria-expanded', String(!closed))
+  el.querySelector('.prov-group-chevron').textContent = closed ? '▶' : '▼'
+}
+
+function _updateGroupHeader(group) {
+  const el = document.getElementById(`prov-group-${group}`)
+  if (!el) return
+  const members = _NODE_INDICES.filter(i => _nodeGroup(i) === group && _nodeSummary[i])
+  const masterIdx = (_cfg && _cfg.master_idx !== undefined) ? parseInt(_cfg.master_idx) : -1
+  const fmt = d => d.toLocaleString('en-US', {maximumFractionDigits: 0})
+  el.querySelector('.prov-group-nodes').innerHTML = members.map(i => {
+    const n = _nodeSummary[i]
+    return `<span class="${n.cls}">${n.sym} p${i}${i === masterIdx ? ' ★' : ''}${n.dusk ? ' ' + fmt(n.dusk) : ''}</span>`
+  }).join('')
+  const total = members.reduce((sum, i) => sum + _nodeSummary[i].dusk, 0)
+  el.querySelector('.prov-group-total').textContent = total ? fmt(total) + ' DUSK' : ''
+}
+
 // ── DYNAMIC RENDERING: LIVE CARD CONTAINERS ──────────────────────────────────
 function _renderLiveCardContainers() {
   const host = document.getElementById('prov-cards-list')
   if (!host) return
-  host.innerHTML = _NODE_INDICES.map((idx, i) => {
-    const isLast = i === _NODE_INDICES.length - 1
-    const border = isLast ? '' : 'border-bottom:1px solid var(--border);'
-    return `<div id="node${idx}-wrap" data-role="${_nodeRole(idx)}" style="flex-shrink:0;${border}display:flex;flex-direction:column;">
-      <div id="node${idx}-header" style="padding:6px 14px 4px;font-size:9px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);display:flex;align-items:center;">Provisioner ${idx}</div>
-      <div id="node${idx}-body" style="padding:0 14px 8px;"></div>
+  host.innerHTML = Object.entries(_NODE_GROUPS).map(([group, name]) => {
+    const members = _NODE_INDICES.filter(i => _nodeGroup(i) === group)
+    if (!members.length) return ''
+    const closed = _collapsedGroups.has(group)
+    return `<div id="prov-group-${group}" class="prov-group${closed ? ' collapsed' : ''}" data-group="${group}" data-role="${_nodeRole(members[0])}">
+      <button type="button" class="prov-group-toggle" aria-expanded="${!closed}" onclick="_toggleGroup('${group}')">
+        <span>${name}</span>
+        <span class="prov-group-nodes"></span>
+        <span class="prov-group-total"></span>
+        <span class="prov-group-chevron">${closed ? '▶' : '▼'}</span>
+      </button>
+      <div class="prov-group-body">${members.map(idx => `
+        <div id="node${idx}-wrap">
+          <div id="node${idx}-header" class="prov-node-header">Provisioner ${idx}</div>
+          <div id="node${idx}-body"></div>
+        </div>`).join('')}
+      </div>
     </div>`
   }).join('')
   _provFilterApply()
@@ -1356,18 +1428,9 @@ function _provFilterApply() {
     const b = document.getElementById(`prov-filter-${f}`)
     if (b) b.classList.toggle('active', f === _provFilter)
   }
-  let lastVisible = null
-  for (const idx of _NODE_INDICES) {
-    const w = document.getElementById(`node${idx}-wrap`)
-    if (!w) continue
-    const show = _provFilter === 'all' || w.dataset.role === _provFilter
-    w.style.display = show ? 'flex' : 'none'
-    if (show) {
-      w.style.borderBottom = '1px solid var(--border)'
-      lastVisible = w
-    }
+  for (const g of document.querySelectorAll('.prov-group')) {
+    g.style.display = (_provFilter === 'all' || g.dataset.role === _provFilter) ? '' : 'none'
   }
-  if (lastVisible) lastVisible.style.borderBottom = ''
 }
 
 // ── DYNAMIC RENDERING: MODAL ROWS ────────────────────────────────────────────
@@ -2033,6 +2096,9 @@ function renderNodeCard(idx, node, container, syncInfo, si) {
       </div>
     </div>
   `
+
+  _nodeSummary[idx] = { cls, sym, dusk: (si && si.stake) ? si.stake / 1e9 : 0 }
+  _updateGroupHeader(_nodeGroup(idx))
 }
 
 
