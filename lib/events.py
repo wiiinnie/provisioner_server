@@ -17,6 +17,10 @@ Allocation rules per window:
 No rot_slave (rotation pair A:1 M:0 I:1), deposit ≥ 1000 DUSK:
     one batch: seed the inactive rot node 1000 + rest → rot_active (same block)
 
+Rotation pair empty (A:0 M:0 I:2), deposit ≥ 1000 DUSK:  [empty_pair_bootstrap]
+    seed one rot node 1000, rest stays in the pool; the state check seeds the
+    partner once the first one reaches ta=1
+
 3-step deposit race flow:
   Step 1 (deposit_received):  event arrived, stake-activate fired
   Step 2 (tx_confirmed/failed): tx/executed result — win/loss decided here
@@ -313,7 +317,7 @@ def _handle_deposit(decoded: dict, block_height: int | None, label: str = "depos
         _dlog({
             "type":      "deposit_received",
             "step":      1,
-            "msg":       (f"{label} {amount_dusk:,.4f} DUSK ({window}) → rot pair short one node: "
+            "msg":       (f"{label} {amount_dusk:,.4f} DUSK ({window}) → rot pair incomplete: "
                           f"seed prov[{seed_idx}] {SEED_DUSK:,.0f}{_rest}"),
             "amount":    amount_dusk,
             "window":    window,
@@ -549,6 +553,10 @@ def _pick_seed_split(amount_lux: int, window: str = "regular") -> tuple | None:
     takes the rest in any window; a maturing partner only in the rotation/snatch
     window (same rule as _pick_target) — otherwise the rest stays in the pool.
 
+    [empty_pair_bootstrap] Both nodes inactive (unstakes took everything): seed
+    one of them alone. The state check cannot do it — it looks every 10 blocks
+    and other operators take a deposit within two.
+
     Returns (seed_idx, seed_addr, partner_idx, partner_addr, partner_active) or
     None (→ normal race); partner_idx is None when only the seed leg is sent.
     Uses cached assess + capacity — no wallet subprocess on the hot path.
@@ -567,16 +575,26 @@ def _pick_seed_split(amount_lux: int, window: str = "regular") -> tuple | None:
         active   = [i for i in ROTATION_PAIR if nodes.get(i, {}).get("status") == "active"]
         maturing = [i for i in ROTATION_PAIR if nodes.get(i, {}).get("status") in ("maturing", "seeded")]
         inactive = [i for i in ROTATION_PAIR if nodes.get(i, {}).get("status") == "inactive"]
-        if len(inactive) != 1 or len(active) + len(maturing) != 1:
+        empty_pair = len(inactive) == len(ROTATION_PAIR)
+        if not empty_pair and (len(inactive) != 1 or len(active) + len(maturing) != 1):
             return None
-        seed_idx = inactive[0]
-        if active:
+        if empty_pair:
+            # A failed stake-info query also reports every node as inactive
+            # (registered=None): seeding then could top up an active node.
+            if any(nodes.get(i, {}).get("registered") is None for i in ROTATION_PAIR):
+                return None
+            # Prefer a node without residual rewards (see the reward check below).
+            seed_idx = min(inactive, key=lambda i: (nodes.get(i, {}).get("reward_dusk", 0.0) > 0, i))
+            act_idx, act_active = None, False
+        elif active:
+            seed_idx = inactive[0]
             act_idx, act_active = active[0], True
         else:
             # Partner must be ta=1: seeding next to a ta=2 node leaves both at
             # ta=2 (bad stagger — the state check would deactivate one again).
             if nodes.get(maturing[0], {}).get("ta") != 1:
                 return None
+            seed_idx = inactive[0]
             act_idx, act_active = maturing[0], False
             if window not in ("rotation", "snatch"):
                 act_idx = None      # seed only; rest stays in pool (see _pick_target)
@@ -604,6 +622,9 @@ def _pick_seed_split(amount_lux: int, window: str = "regular") -> tuple | None:
         act_addr  = _a(act_idx) if act_idx is not None else None
         if not seed_addr or (act_idx is not None and not act_addr):
             return None
+        if empty_pair:
+            from .rotation import wait_for_ta1
+            wait_for_ta1(seed_idx)
         return seed_idx, seed_addr, act_idx, act_addr, act_active
     except Exception as e:
         _log(f"[events] _pick_seed_split error: {e}")

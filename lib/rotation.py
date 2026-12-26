@@ -315,6 +315,13 @@ def is_seed_inflight() -> bool:
         return _seed_inflight_until > time.time()
 
 
+def wait_for_ta1(idx: int) -> None:
+    """[empty_pair_bootstrap] A lone bootstrap seed is on its way to this node:
+    the state check seeds the partner once it reaches ta=1 (keeps the stagger)."""
+    with _state_lock:
+        _rotation_state["waiting_for_ta1_idx"] = idx
+
+
 def seed_if_needed(amount_dusk: float, source: str) -> bool:
     """
     Called by events.py when a deposit/reward ≥ 1000 DUSK arrives.
@@ -809,6 +816,12 @@ def _run_state_check(block_height: int, cur_epoch: int, blk_left: int) -> None:
         tas      = {i: nodes.get(i,{}).get("ta") for i in rot}
         _rlog_info(f"A:{len(active)} M:{len(maturing)} I:{len(inactive)} ta={tas}")
 
+        # [empty_pair_bootstrap] A failed stake-info query reports every node as
+        # inactive — never act on that.
+        if all(nodes.get(i,{}).get("registered") is None for i in rot):
+            _rlog_warn("stake-info unavailable — state check skipped")
+            return
+
         # ── Record sweeper candidate (regular window only, sweeper enabled) ──
         # During rotation window, the pool holds freed liquidation stake — don't touch it.
         # Plus a 10-block buffer before rotation window: a sweeper tx fired right
@@ -834,7 +847,15 @@ def _run_state_check(block_height: int, cur_epoch: int, blk_left: int) -> None:
             waiting_idx = _rotation_state.get("waiting_for_ta1_idx")
         if waiting_idx is not None:
             waiting_ta = nodes.get(waiting_idx, {}).get("ta")
-            if waiting_ta == 1:
+            # [empty_pair_bootstrap] The awaited seed never landed (or was eaten
+            # by an unstake), or the node went active unseen: waiting on would
+            # block every later check (testnet 2026-12-25, epoch 2412).
+            if waiting_ta not in (1, 2) and not is_seed_inflight():
+                _rlog_warn(f"prov[{waiting_idx}] is not maturing (ta={waiting_ta}) — "
+                           f"no longer waiting for its ta=1")
+                with _state_lock:
+                    _rotation_state["waiting_for_ta1_idx"] = None
+            elif waiting_ta == 1:
                 # Find the inactive one to re-seed
                 inactive_rot = [i for i in rot if nodes.get(i,{}).get("status") == "inactive"
                                 and i != waiting_idx]
@@ -907,6 +928,12 @@ def _run_state_check(block_height: int, cur_epoch: int, blk_left: int) -> None:
             if is_seed_inflight():
                 _rlog_info(f"no active provisioner — deposit-race seed of prov[{inactive[0]}] in flight, waiting")
                 return
+            # [empty_pair_bootstrap] Seeding next to a ta=2 node leaves both at
+            # ta=2 (bad stagger) — hold until it reaches ta=1.
+            if tas.get(maturing[0]) != 1:
+                _rlog_info(f"prov[{maturing[0]}] at ta=2 — seeding prov[{inactive[0]}] once it reaches ta=1")
+                wait_for_ta1(maturing[0])
+                return
             _rlog_warn(f"no active provisioner, one maturing — seeding prov[{inactive[0]}]")
             threading.Thread(target=_seed_node,
                              args=(inactive[0], SEED_DUSK, "periodic check", nodes),
@@ -915,10 +942,24 @@ def _run_state_check(block_height: int, cur_epoch: int, blk_left: int) -> None:
 
         # ── A:0 M:0 I:2 → seed one, wait for ta=1, then seed second ──────────
         if len(active) == 0 and len(maturing) == 0 and len(inactive) == 2:
-            target = inactive[0]
-            other  = inactive[1]
+            if is_seed_inflight():
+                _rlog_info("rotation pair empty — deposit-race seed in flight, waiting")
+                return
+            # [empty_pair_bootstrap] A node without residual rewards can be
+            # seeded at once; one with rewards needs a ~50s reset first.
+            dirty  = [i for i in inactive if nodes.get(i,{}).get("reward_dusk", 0.0) > 0]
+            target, other = sorted(inactive, key=lambda i: (i in dirty, i))
             pool   = _pool_dusk()
             if pool < SEED_DUSK:
+                # Use the idle time for the reset, so that the next deposit can
+                # be seeded without it. Once per node and epoch, and early
+                # enough to be done (≤ 5 min) before the rotation window.
+                todo = [i for i in dirty if _reward_reset_epoch.get(i) != cur_epoch]
+                if todo and blk_left > _rot_win + 40:
+                    _reward_reset_epoch[todo[0]] = cur_epoch
+                    threading.Thread(target=_clear_residual_rewards,
+                                     args=(todo[0], nodes), daemon=True).start()
+                    return
                 _rlog_warn(f"A:0 M:0 I:2 — need {SEED_DUSK:.0f} DUSK but pool={pool:.2f}. waiting…")
                 return
             _rlog_step(f"A:0 M:0 I:2 — seeding prov[{target}] with {SEED_DUSK:.0f} DUSK")
@@ -1132,6 +1173,79 @@ def _precheck_rotation(cur_epoch: int) -> None:
 
 # ── Seed node ─────────────────────────────────────────────────────────────────
 
+# [empty_pair_bootstrap] node idx → epoch of its last idle-time reward reset
+_reward_reset_epoch: dict = {}
+
+
+def _reset_provisioner(idx: int, addr: str, reward_dusk: float) -> bool:
+    """Liquidate + terminate an inactive node that still holds rewards, so that
+    it can be seeded again. True once both are confirmed."""
+    _rlog_step(f"seed prov[{idx}]: residual reward {reward_dusk:.4f} DUSK detected — "
+               f"liquidate+terminate to reset before seeding")
+    from .rues import (
+        register_tx_confirm as _rtc_pre,
+        get_tx_confirm_result as _gtcr_pre,
+        wait_for_block as _wait_pre,
+    )
+
+    # ── Pre-reset liquidate (with confirmation) ────────────────────────
+    _liq_evt_pre = _rtc_pre("liquidate", addr)
+    r_liq = _cmd(f"pool liquidate --skip-confirmation --provisioner {addr}")
+    if not r_liq.get("ok"):
+        err = r_liq.get("stderr", "")[:300]
+        if any(x in err.lower() for x in ("no stake", "nothing to liquidate", "does not exist")):
+            _rlog_warn(f"seed prov[{idx}]: pre-liquidate: already empty — proceeding")
+            _liq_evt_pre.set()
+        else:
+            _rlog_err(f"seed prov[{idx}]: pre-liquidate failed: {err}")
+            return False
+    else:
+        _rlog_info(f"seed prov[{idx}]: pre-liquidate tx sent — waiting for confirmation (120s)…")
+    if not _liq_evt_pre.wait(timeout=120):
+        _rlog_err(f"seed prov[{idx}]: pre-liquidate confirmation timeout — aborting")
+        return False
+
+    # n+2 block gap before terminate
+    _liq_res_pre   = _gtcr_pre("liquidate", addr)
+    _liq_block_pre = (_liq_res_pre or {}).get("block_height", 0)
+    if _liq_block_pre:
+        _target_pre = _liq_block_pre + 1
+        _rlog_step(f"  ↳ pre-liquidate executed at block {_liq_block_pre}; "
+                   f"waiting for block {_target_pre} (n+2 safety)")
+        if not _wait_pre(_target_pre, timeout=60):
+            _rlog_warn(f"  ↳ block-gap wait timeout — proceeding anyway")
+    else:
+        _rlog_warn(f"  ↳ no block_height in pre-liquidate result — falling back to 22s sleep")
+        import time as _time_pre; _time_pre.sleep(22)
+
+    # ── Pre-reset terminate (with confirmation) ────────────────────────
+    _term_evt_pre = _rtc_pre("terminate", addr)
+    r_term = _cmd(f"pool terminate --skip-confirmation --provisioner {addr}")
+    if not r_term.get("ok"):
+        _rlog_err(f"seed prov[{idx}]: pre-terminate failed: {r_term.get('stderr','')[:300]}")
+        return False
+    _rlog_info(f"seed prov[{idx}]: pre-terminate tx sent — waiting for confirmation (120s)…")
+    if not _term_evt_pre.wait(timeout=120):
+        _rlog_err(f"seed prov[{idx}]: pre-terminate confirmation timeout — aborting")
+        return False
+    _rlog_ok(f"seed prov[{idx}]: provisioner reset — proceeding with seed")
+    return True
+
+
+def _clear_residual_rewards(idx: int, nodes: dict) -> None:
+    """[empty_pair_bootstrap] Reset an empty rotation node while there is nothing
+    to seed it with. The freed rewards go to the pool, as with any terminate."""
+    _set_state(IN_PROGRESS)
+    try:
+        addr = _addr(idx, nodes)
+        if addr:
+            _reset_provisioner(idx, addr, nodes.get(idx, {}).get("reward_dusk", 0.0))
+    except Exception as e:
+        _rlog_err(f"reset prov[{idx}] error: {e}")
+    finally:
+        _set_state(ROTATING)
+
+
 def _seed_node(idx: int, amount_dusk: float, reason: str, nodes: dict = None) -> None:
     """Stake exactly amount_dusk into an inactive provisioner.
     If the node has residual rewards (inactive but reward_dusk > 0),
@@ -1149,55 +1263,8 @@ def _seed_node(idx: int, amount_dusk: float, reason: str, nodes: dict = None) ->
         # ── [n2_gap_hotfix] full tx_confirm + n+2 block gap (was unconfirmed before) ──
         reward_dusk = (nodes or {}).get(idx, {}).get("reward_dusk", 0.0) if nodes else 0.0
         if reward_dusk > 0:
-            _rlog_step(f"seed prov[{idx}]: residual reward {reward_dusk:.4f} DUSK detected — "
-                       f"liquidate+terminate to reset before seeding")
-            from .rues import (
-                register_tx_confirm as _rtc_pre,
-                get_tx_confirm_result as _gtcr_pre,
-                wait_for_block as _wait_pre,
-            )
-
-            # ── Pre-reset liquidate (with confirmation) ────────────────────────
-            _liq_evt_pre = _rtc_pre("liquidate", addr)
-            r_liq = _cmd(f"pool liquidate --skip-confirmation --provisioner {addr}")
-            if not r_liq.get("ok"):
-                err = r_liq.get("stderr", "")[:300]
-                if any(x in err.lower() for x in ("no stake", "nothing to liquidate", "does not exist")):
-                    _rlog_warn(f"seed prov[{idx}]: pre-liquidate: already empty — proceeding")
-                    _liq_evt_pre.set()
-                else:
-                    _rlog_err(f"seed prov[{idx}]: pre-liquidate failed: {err}")
-                    _set_state(ROTATING); return
-            else:
-                _rlog_info(f"seed prov[{idx}]: pre-liquidate tx sent — waiting for confirmation (120s)…")
-            if not _liq_evt_pre.wait(timeout=120):
-                _rlog_err(f"seed prov[{idx}]: pre-liquidate confirmation timeout — aborting")
+            if not _reset_provisioner(idx, addr, reward_dusk):
                 _set_state(ROTATING); return
-
-            # n+2 block gap before terminate
-            _liq_res_pre   = _gtcr_pre("liquidate", addr)
-            _liq_block_pre = (_liq_res_pre or {}).get("block_height", 0)
-            if _liq_block_pre:
-                _target_pre = _liq_block_pre + 1
-                _rlog_step(f"  ↳ pre-liquidate executed at block {_liq_block_pre}; "
-                           f"waiting for block {_target_pre} (n+2 safety)")
-                if not _wait_pre(_target_pre, timeout=60):
-                    _rlog_warn(f"  ↳ block-gap wait timeout — proceeding anyway")
-            else:
-                _rlog_warn(f"  ↳ no block_height in pre-liquidate result — falling back to 22s sleep")
-                import time as _time_pre; _time_pre.sleep(22)
-
-            # ── Pre-reset terminate (with confirmation) ────────────────────────
-            _term_evt_pre = _rtc_pre("terminate", addr)
-            r_term = _cmd(f"pool terminate --skip-confirmation --provisioner {addr}")
-            if not r_term.get("ok"):
-                _rlog_err(f"seed prov[{idx}]: pre-terminate failed: {r_term.get('stderr','')[:300]}")
-                _set_state(ROTATING); return
-            _rlog_info(f"seed prov[{idx}]: pre-terminate tx sent — waiting for confirmation (120s)…")
-            if not _term_evt_pre.wait(timeout=120):
-                _rlog_err(f"seed prov[{idx}]: pre-terminate confirmation timeout — aborting")
-                _set_state(ROTATING); return
-            _rlog_ok(f"seed prov[{idx}]: provisioner reset — proceeding with seed")
 
         pool = _pool_dusk()
         if pool < amount_dusk:

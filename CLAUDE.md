@@ -167,6 +167,14 @@ if blk: wait_for_block(blk + 1, timeout=60)      # from lib.rues
   sequence for the rotation pair. It also hosts the redistribute hooks.
 - Normal rotation: liquidate rot_active → pool, re-seed it 1k (→ new rot_slave),
   top up rot_slave with pool balance (→ new rot_active/rot_master at target).
+- **Empty rotation pair** (`[empty_pair_bootstrap]`, 2026-12-26): when unstakes
+  drain both nodes, the deposit race seeds one node with 1000 DUSK from the first
+  deposit ≥ 1000 (`_pick_seed_split`, rest stays in the pool), the state check
+  seeds the partner once the first is ta=1. Residual rewards are reset
+  (liquidate + terminate) while the pool is empty, once per node and epoch. A
+  wait for a node that is not maturing is dropped (it used to block the state
+  check for good). `registered=None` = stake-info failed: every node then reads
+  as inactive, never act on it.
 
 ---
 
